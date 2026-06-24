@@ -124,7 +124,7 @@ def test_run_agent_passes_correct_system_prompt(force_fallback, monkeypatch):
     from app.utils.llm_client import llm_client
 
     monkeypatch.setattr(llm_client, "_unavailable", False)
-    monkeypatch.setattr(llm_client, "_client", object())  # 装作可用
+    monkeypatch.setattr(llm_client._inner, "_client", object())  # 装作可用
     monkeypatch.setattr(llm_client, "invoke", fake_invoke)
     # 关掉原生 tool_calls 路径，强制走 prompt-based
     monkeypatch.setattr(chat_agent, "_try_native_tool_calls", lambda *a, **k: None)

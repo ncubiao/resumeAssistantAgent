@@ -45,7 +45,7 @@ def test_extract_parses_llm_json(monkeypatch):
     from app.utils.llm_client import llm_client
 
     monkeypatch.setattr(llm_client, "_unavailable", False)
-    monkeypatch.setattr(llm_client, "_client", object())
+    monkeypatch.setattr(llm_client._inner, "_client", object())
     monkeypatch.setattr(
         llm_client,
         "invoke_json",
@@ -64,7 +64,7 @@ def test_extract_normalizes_bad_kind(monkeypatch):
     from app.utils.llm_client import llm_client
 
     monkeypatch.setattr(llm_client, "_unavailable", False)
-    monkeypatch.setattr(llm_client, "_client", object())
+    monkeypatch.setattr(llm_client._inner, "_client", object())
     monkeypatch.setattr(
         llm_client, "invoke_json", lambda **kw: {"memories": [{"kind": "weird", "content": "x"}]}
     )
