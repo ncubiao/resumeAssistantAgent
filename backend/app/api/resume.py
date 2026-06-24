@@ -121,7 +121,7 @@ async def search_resumes(
                 if not rid:
                     continue
                 try:
-                    orm = repo.get_by_id(db, UUID(str(rid)))
+                    orm = repo.get_by_id(db, str(rid))
                 except ValueError:
                     orm = None
                 # lazy cleanup：FAISS 残留但 DB 已删的记录直接跳过
@@ -218,8 +218,9 @@ def _index_resume(resume_id: UUID, raw_text: str, parsed: dict) -> None:
         logger.warning("vector index update failed", error=str(exc))
 
 
-def _parse_uuid(resume_id: str) -> UUID:
+def _parse_uuid(resume_id: str) -> str:
+    """校验 ID 是合法 UUID 格式，返回其字符串形式（PK 列为 String）。"""
     try:
-        return UUID(resume_id)
+        return str(UUID(resume_id))
     except (ValueError, AttributeError, TypeError):
         raise HTTPException(status_code=400, detail="无效的简历 ID（应为 UUID）") from None

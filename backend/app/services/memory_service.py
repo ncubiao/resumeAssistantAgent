@@ -10,8 +10,6 @@
 """
 from __future__ import annotations
 
-from uuid import UUID
-
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -138,14 +136,13 @@ def recall_memories(session: Session, *, user_id: str, query: str, k: int | None
         if qv is not None:
             # 多取一些再按 user_id 过滤
             hits = memory_store.search(qv, k=k * 4)
-            mem_ids: list[UUID] = []
+            mem_ids: list[str] = []
             for hit in hits:
                 if hit.get("user_id") != user_id:
                     continue
-                try:
-                    mem_ids.append(UUID(str(hit.get("memory_id"))))
-                except (ValueError, TypeError):
-                    continue
+                mid = hit.get("memory_id")
+                if mid:
+                    mem_ids.append(str(mid))
                 if len(mem_ids) >= k:
                     break
             if mem_ids:

@@ -19,6 +19,7 @@ python-dotenv>=1.0,<2
 # ---------- ORM ----------
 SQLAlchemy>=2.0.25,<2.1
 psycopg2-binary>=2.9.10,<3.0
+alembic>=1.13,<2.0  # schema migration management
 
 # ---------- LLM / Agent ----------
 langchain>=0.1.10,<0.3

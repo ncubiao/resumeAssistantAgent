@@ -105,7 +105,7 @@ async def rewrite_paragraph(payload: RewriteRequest) -> RewriteResultOut:
 
 def _load_resume_text(db: Session, resume_id: str) -> str:
     try:
-        rid = UUID(resume_id)
+        rid = str(UUID(resume_id))
     except (ValueError, AttributeError, TypeError):
         raise HTTPException(status_code=400, detail=f"无效的简历 ID: {resume_id}") from None
     orm = repo.get_by_id(db, rid)

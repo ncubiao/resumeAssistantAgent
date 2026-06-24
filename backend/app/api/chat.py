@@ -24,9 +24,10 @@ logger = get_logger("api.chat")
 router = APIRouter()
 
 
-def _parse_uuid(value: str) -> UUID:
+def _parse_uuid(value: str) -> str:
+    """校验合法 UUID 格式，返回字符串（PK 列为 String）。"""
     try:
-        return UUID(value)
+        return str(UUID(value))
     except (ValueError, AttributeError, TypeError):
         raise HTTPException(status_code=400, detail=f"无效的 ID: {value}") from None
 

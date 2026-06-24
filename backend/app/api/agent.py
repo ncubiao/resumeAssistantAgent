@@ -79,7 +79,7 @@ async def analyze(
 def _resolve_raw_text(payload: AgentAnalyzeRequest, db: Session) -> str:
     if payload.resume_id:
         try:
-            rid = UUID(payload.resume_id)
+            rid = str(UUID(payload.resume_id))
         except (ValueError, AttributeError, TypeError):
             raise HTTPException(status_code=400, detail="无效的简历 ID（应为 UUID）") from None
         orm = repo.get_by_id(db, rid)

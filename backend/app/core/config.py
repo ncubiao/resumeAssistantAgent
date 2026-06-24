@@ -76,6 +76,9 @@ class Settings(BaseSettings):
     auth_enabled: bool = False
     api_keys: str = ""  # 逗号分隔的合法 X-API-Key 列表
 
+    # JWT 签名密钥（本地开发自动生成，生产必须显式配置）
+    secret_key: str = ""
+
     # CORS：逗号分隔的允许来源。默认仅放行本地前端，不再用通配 "*"。
     # 显式设为 "*" 时会自动关闭 allow_credentials（浏览器规范要求）。
     cors_allow_origins: str = "http://localhost:8501,http://127.0.0.1:8501"
