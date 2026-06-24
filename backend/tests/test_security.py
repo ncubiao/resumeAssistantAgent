@@ -85,14 +85,18 @@ def test_auth_enabled_accepts_valid_key(client, monkeypatch):
     assert resp.status_code == 200
 
 
-def test_auth_enabled_but_no_keys_allows(client, monkeypatch):
-    """开启鉴权但未配置 key：放行（配置疏漏保护）。"""
+def test_auth_enabled_but_no_static_keys_still_requires_auth(client, monkeypatch):
+    """开启鉴权、未配静态 API_KEYS：仍要求有效凭证（JWT/DB key），无凭证 → 401。
+
+    业务路由改用 get_current_user（JWT + DB / 静态 key），不再 fail-open；
+    静态 key 缺省不代表放行——真正的凭证来源是 JWT 或 DB 中的 API Key。
+    """
     from app.core import security
 
     monkeypatch.setattr(security.settings, "auth_enabled", True)
     monkeypatch.setattr(security.settings, "api_keys", "")
     resp = client.get("/api/v1/resumes")
-    assert resp.status_code == 200
+    assert resp.status_code == 401
 
 
 def test_health_open_even_with_auth(client, monkeypatch):
@@ -125,3 +129,14 @@ def test_rate_limit_exempts_health(client, monkeypatch):
     monkeypatch.setattr(middleware.settings, "rate_limit_per_minute", 1)
     # health 豁免，多次都 200
     assert all(client.get("/health").status_code == 200 for _ in range(5))
+
+
+# ---------------- 安全响应头 ----------------
+
+def test_security_headers_present(client):
+    resp = client.get("/health")
+    assert resp.headers.get("X-Content-Type-Options") == "nosniff"
+    assert resp.headers.get("X-Frame-Options") == "DENY"
+    assert "Strict-Transport-Security" in resp.headers
+    assert "Content-Security-Policy" in resp.headers
+    assert "frame-ancestors 'none'" in resp.headers["Content-Security-Policy"]

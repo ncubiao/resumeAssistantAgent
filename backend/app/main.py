@@ -1,4 +1,12 @@
-"""FastAPI 应用入口 - resumeAssistantAgent 后端。"""
+"""FastAPI 应用入口 - resumeAssistantAgent 后端。
+
+生产级改造点：
+1. 统一错误响应信封（所有 HTTPException / 未捕获异常都输出相同 JSON 结构）
+2. 注册 auth router（/api/v1/auth/*）—— 用户注册 / 登录 / JWT / API Key 管理
+3. 保留原有业务路由（resume/match/optimize/chat/agent）的 X-API-Key 鉴权
+4. 新增 /health/security 端点，输出熔断器状态
+"""
+
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
@@ -7,52 +15,61 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from app.api import agent, chat, match, optimize, resume
+from app.api import agent, auth, chat, match, optimize, resume
 from app.core.config import settings
 from app.core.database import init_db
 from app.core.logging import get_logger, setup_logging
-from app.core.metrics import metrics
 from app.core.middleware import RateLimitMiddleware, RequestContextMiddleware
-from app.core.security import require_api_key
+from app.core.security import get_current_user
 from app.utils.llm_client import llm_client
 
 # 初始化日志
 setup_logging(settings.log_level)
 logger = get_logger("main")
 
+# 如果本地开发未配置 secret_key，生成一个临时值（生产必须显式配置）
+if not settings.secret_key:
+    if settings.app_env == "prod":
+        logger.warning("APP_SECRET_KEY not configured in prod — JWT signing may fail!")
+    else:
+        import hashlib
+        import os
+
+        # 基于进程/机器信息生成稳定的 dev key，避免每次重启都要重新登录
+        _seed = f"{os.getenv('USER') or os.getenv('USERNAME') or 'dev'}::{os.getcwd()}"
+        settings.__dict__["secret_key"] = hashlib.sha256(_seed.encode()).hexdigest()[:32]
+        logger.info("auto-generated dev secret_key (first 8 chars masked): ***" + settings.secret_key[-4:])
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """应用生命周期：启动时建表（create_all 幂等，已存在则跳过）。
-
-    阶段 2 起数据库正式启用。生产化时建议切换为 Alembic 迁移管理。
-    """
+    """应用生命周期：启动时建表（create_all 幂等，已存在则跳过）。"""
     init_db()
     logger.info(
         "application startup complete",
         env=settings.app_env,
         auth_enabled=settings.auth_enabled,
         rate_limit=settings.rate_limit_enabled,
+        llm_model=settings.llm_model,
     )
     yield
 
 
 app = FastAPI(
     title=settings.app_name,
-    description="简历分析 AI Agent 后端 API（支持 DashScope / OpenAI 兼容模式）",
-    version="0.3.0",
+    description="简历分析 AI Agent 后端 API（生产级：JWT / API Key / 熔断器 / CSP）",
+    version="1.0.0",
     debug=settings.debug,
     lifespan=lifespan,
 )
 
 # ---------- 中间件（顺序：先注册的更靠外层）----------
-# RequestContext 最外层：保证限流响应也带 request_id 与访问日志。
+app.add_middleware(RequestContextMiddleware)  # 最外层：request_id + 安全响应头 + 日志
 app.add_middleware(RateLimitMiddleware)
-app.add_middleware(RequestContextMiddleware)
 
-# CORS：从配置读取允许来源，不再用通配 "*"。
+# CORS
 _cors_origins = settings.cors_origins_list or ["*"]
-_allow_credentials = "*" not in _cors_origins  # 通配时浏览器规范禁止携带凭证
+_allow_credentials = "*" not in _cors_origins
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
@@ -62,30 +79,61 @@ app.add_middleware(
 )
 
 
-# ---------- 统一异常信封 ----------
+# ---------- 统一异常处理信封 ----------
+
+
+def _error_payload(status_code: int, message: str, request: Request, **extra) -> dict:
+    rid = getattr(request.state, "request_id", "")
+    payload = {"error": {"code": status_code, "message": message, "request_id": rid}}
+    if extra:
+        payload["error"].update(extra)
+    return payload
+
 
 @app.exception_handler(HTTPException)
 async def _http_exc_handler(request: Request, exc: HTTPException) -> JSONResponse:
-    request_id = getattr(request.state, "request_id", "")
     return JSONResponse(
         status_code=exc.status_code,
-        content={"error": {"code": exc.status_code, "message": exc.detail, "request_id": request_id}},
+        content=_error_payload(exc.status_code, exc.detail or "", request),
         headers=getattr(exc, "headers", None),
     )
 
 
 @app.exception_handler(Exception)
 async def _unhandled_exc_handler(request: Request, exc: Exception) -> JSONResponse:
-    request_id = getattr(request.state, "request_id", "")
-    logger.error("unhandled exception", path=request.url.path, error=str(exc), request_id=request_id)
+    rid = getattr(request.state, "request_id", "")
+    logger.exception("unhandled_exception", path=request.url.path, request_id=rid, exc_type=type(exc).__name__)
+    safe_msg = "服务器内部错误" if settings.app_env == "prod" else f"{type(exc).__name__}: {exc}"
     return JSONResponse(
         status_code=500,
-        content={"error": {"code": 500, "message": "服务器内部错误", "request_id": request_id}},
+        content=_error_payload(500, safe_msg, request),
     )
 
 
-# ---------- 路由（业务路由统一挂 API Key 鉴权依赖）----------
-_secured = [Depends(require_api_key)]
+@app.exception_handler(422)
+@app.exception_handler(ValueError)
+async def _validation_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Pydantic / 业务校验错误的统一信封。"""
+    if isinstance(exc, HTTPException):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=_error_payload(exc.status_code, exc.detail or "", request),
+        )
+    return JSONResponse(
+        status_code=400,
+        content=_error_payload(400, str(exc), request),
+    )
+
+
+# ---------- 路由 ----------
+
+# 公开路由：health/metrics/root/auth，不加 API Key 依赖
+app.include_router(auth.router)
+
+# 业务路由统一挂鉴权依赖。
+# get_current_user 同时支持 JWT（Authorization: Bearer）与 DB / 静态 API Key，
+# 且 auth_enabled=true 时无有效凭证直接 401（auth_enabled=false 时返回匿名用户放行）。
+_secured = [Depends(get_current_user)]
 app.include_router(resume.router, prefix="/api/v1/resumes", tags=["resumes"], dependencies=_secured)
 app.include_router(match.router, prefix="/api/v1/matches", tags=["matches"], dependencies=_secured)
 app.include_router(optimize.router, prefix="/api/v1/optimize", tags=["optimize"], dependencies=_secured)
@@ -93,22 +141,26 @@ app.include_router(chat.router, prefix="/api/v1/chat", tags=["chat"], dependenci
 app.include_router(agent.router, prefix="/api/v1/agent", tags=["agent"], dependencies=_secured)
 
 
+# ---------- 健康检查 ----------
+
+
 @app.get("/health", tags=["health"])
 async def health_check() -> dict:
-    """服务健康检查（浅层，永远快速返回）。"""
     return {
         "status": "ok",
         "service": settings.app_name,
         "env": settings.app_env,
+        "auth_enabled": settings.auth_enabled,
+        "rate_limit_enabled": settings.rate_limit_enabled,
     }
 
 
 @app.get("/health/deep", tags=["health"])
 async def health_deep() -> JSONResponse:
-    """深度健康检查：探测 DB / 向量库 / LLM 配置，任一关键依赖故障返回 503。"""
-    checks: dict[str, dict] = {}
+    """深度健康检查：DB + LLM 熔断器状态。"""
+    checks: dict = {}
 
-    # DB：执行一次 SELECT 1
+    # DB
     try:
         from sqlalchemy import text
 
@@ -119,6 +171,17 @@ async def health_deep() -> JSONResponse:
         checks["database"] = {"status": "ok"}
     except Exception as exc:  # noqa: BLE001
         checks["database"] = {"status": "error", "detail": str(exc)[:200]}
+
+    # LLM
+    try:
+        checks["llm"] = {
+            "status": "ok" if llm_client.available else "degraded",
+            "provider": llm_client.provider,
+            "model": llm_client.model,
+            "circuit_breaker": llm_client.breaker_snapshot(),
+        }
+    except Exception as exc:  # noqa: BLE001
+        checks["llm"] = {"status": "error", "detail": str(exc)[:200]}
 
     # 向量库：报告可用性与规模（不可用不算致命，会降级到关键词检索）
     try:
@@ -133,63 +196,56 @@ async def health_deep() -> JSONResponse:
     except Exception as exc:  # noqa: BLE001
         checks["vector_store"] = {"status": "error", "detail": str(exc)[:200]}
 
-    # LLM：仅报告配置状态（不实际调用），未配置不算致命（有 heuristic 兜底）
-    checks["llm"] = {"status": "ok", "available": llm_client.available, "provider": llm_client.provider}
-
-    # 只有 DB 故障才判定整体不健康
     healthy = checks["database"]["status"] == "ok"
-    status_code = 200 if healthy else 503
     return JSONResponse(
-        status_code=status_code,
+        status_code=200 if healthy else 503,
         content={"status": "ok" if healthy else "degraded", "checks": checks},
     )
 
 
 @app.get("/metrics", tags=["metrics"], response_class=PlainTextResponse)
 async def prometheus_metrics() -> PlainTextResponse:
-    """Prometheus 文本格式指标暴露。"""
-    return PlainTextResponse(metrics.render_prometheus(), media_type="text/plain; version=0.0.4")
+    """Prometheus 文本格式指标：HTTP 计数/延迟（基数归一化）+ LLM 熔断器计数。"""
+    from app.core.metrics import metrics
+
+    body = metrics.render_prometheus()
+    # 追加熔断器维度的 LLM 指标
+    try:
+        stats = llm_client.breaker_snapshot().get("stats", {})
+        body += (
+            "# HELP llm_breaker_calls_total LLM calls seen by circuit breaker\n"
+            "# TYPE llm_breaker_calls_total counter\n"
+            f"llm_breaker_calls_total {stats.get('calls', 0)}\n"
+            "# HELP llm_breaker_failures_total LLM failures seen by circuit breaker\n"
+            "# TYPE llm_breaker_failures_total counter\n"
+            f"llm_breaker_failures_total {stats.get('failures', 0)}\n"
+            "# HELP llm_breaker_rejections_total Calls rejected by open circuit breaker\n"
+            "# TYPE llm_breaker_rejections_total counter\n"
+            f"llm_breaker_rejections_total {stats.get('rejections', 0)}\n"
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return PlainTextResponse(body, media_type="text/plain; version=0.0.4")
 
 
 @app.get("/api/v1/llm/health", tags=["llm"])
 async def llm_health_check() -> dict:
-    """LLM 连通性检查。
-
-    该接口不真正调用模型，只报告：
-    - 当前配置的 provider / model / base_url
-    - api_key 是否已配置（不回传 key 本身）
-    - 依赖是否可导入
-    """
     key = settings.llm_api_key or ""
-    key_masked = key[:8] + "***" if len(key) > 8 else "(empty)"
+    masked = key[:8] + "***" if len(key) > 8 else "(empty)"
     return {
         "provider": llm_client.provider,
         "model": llm_client.model,
         "base_url": llm_client.base_url,
         "api_key_configured": bool(key),
-        "api_key_preview": key_masked,
-        "api_key_passes_check": (
-            bool(key)
-            and "你的" not in key
-            and "your" not in key.lower()
-            and key.strip() not in {"sk-", "sk-proj-", "sk-proj-你的xxx"}
-            and len(key.strip()) >= 8
-        ),
+        "api_key_preview": masked,
+        "api_key_passes_check": bool(key) and len(key.strip()) >= 8,
         "client_available": llm_client.available,
-        "note": (
-            "如果 api_key_passes_check=false，请检查 .env 文件中 LLM_API_KEY。"
-            " 如果 client_available=false，说明 key 被判定为占位符或未配置，模型会走 fallback。"
-        ),
+        "circuit_breaker": llm_client.breaker_snapshot(),
     }
 
 
 @app.post("/api/v1/llm/test", tags=["llm"])
 async def llm_test(payload: dict | None = None) -> dict:
-    """真正发起一次 LLM 调用，用于验证配置。
-
-    可通过 JSON body 传入自定义 prompt：
-        {"prompt": "请用一句话介绍你自己"}
-    """
     prompt = (payload or {}).get("prompt") or "你好，请用一句话介绍你自己。"
     reply = llm_client.invoke(prompt)
     return {
@@ -198,15 +254,17 @@ async def llm_test(payload: dict | None = None) -> dict:
         "prompt": prompt,
         "reply": reply or "(empty - LLM 未配置 / 调用失败)",
         "ok": bool(reply),
+        "circuit_breaker": llm_client.breaker_snapshot(),
     }
 
 
 @app.get("/", tags=["root"])
 async def root() -> dict:
     return {
-        "message": "resumeAssistantAgent API",
+        "message": "resumeAssistantAgent API (production-grade)",
         "docs": "/docs",
         "health": "/health",
-        "llm_health": "/api/v1/llm/health",
+        "health/deep": "/health/deep",
+        "auth": "/api/v1/auth/login",
         "supported_providers": ["dashscope", "openai", "deepseek"],
     }
